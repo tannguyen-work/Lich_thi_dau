@@ -37,7 +37,7 @@ def main():
         if ev.get("impact") in ("Non-Economic", "Holiday"):
             ev_time = datetime.fromisoformat(ev["date"]).astimezone(vn_tz)
             if start_time <= ev_time < end_time:
-                day_note = " (rạng sáng mai)" if ev_time.date() > now.date() else ""
+                day_note = f" (rạng sáng {weekdays_vn[ev_time.weekday()].lower()})" if ev_time.date() > now.date() else ""
                 time_str = ev_time.strftime("%H:%M") + day_note
                 gray_news.append(f"• <b>{time_str}</b> [{ev.get('country')}] — {ev.get('title')}")
     # Chỉ hiển thị nhóm có tin; nếu cả hai đều không có thì giữ thông báo cũ.
