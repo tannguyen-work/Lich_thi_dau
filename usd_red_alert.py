@@ -28,7 +28,7 @@ def main():
         if ev.get("country") == "USD" and ev.get("impact") == "High":
             ev_time = datetime.fromisoformat(ev["date"]).astimezone(vn_tz)
             if start_time <= ev_time < end_time:
-                day_note = " (rạng sáng mai)" if ev_time.date() > now.date() else ""
+                day_note = f" (rạng sáng {weekdays_vn[ev_time.weekday()].lower()})" if ev_time.date() > now.date() else ""
                 time_str = ev_time.strftime("%H:%M") + day_note
                 red_usd_news.append(f"• <b>{time_str}</b> — {ev.get('title')}")
     # BỔ SUNG: Tin màu xám (Non-Economic) của tất cả các đồng tiền
