@@ -1,0 +1,228 @@
+name: Test FED - Monday USD
+
+'on':
+  workflow_dispatch:
+    inputs:
+      monday:
+        description: 'Thứ Hai (YYYY-MM-DD), ví dụ 2026-01-19. Bỏ trống để chọn thứ Hai kế tiếp theo giờ Việt Nam.'
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  check-fed:
+    name: Kiểm tra lịch Fed và ngày nghỉ ngân hàng USD
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Chuẩn bị trình đọc HTML
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/fed-env"
+          "$RUNNER_TEMP/fed-env/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: lxml==6.1.1
+
+      - name: Kiểm tra độc lập hai nguồn và ghi vào Summary
+        shell: bash
+        env:
+          MONDAY: ${{ inputs.monday }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/fed-env/bin/python" - <<'PYTHON'
+          import calendar
+          import html
+          import os
+          import re
+          import subprocess
+          import tempfile
+          from datetime import date, datetime, time, timedelta
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+
+          from lxml import html as dom
+
+          VN = ZoneInfo("Asia/Ho_Chi_Minh")
+          NY = ZoneInfo("America/New_York")
+          BASE = "https://www.federalreserve.gov"
+          K8 = BASE + "/aboutthefed/k8.htm"
+          lines = ["## Giai đoạn 1 · Kiểm tra hai nguồn Fed", ""]
+
+
+          def require(ok, message):
+              if not ok:
+                  raise ValueError(message)
+
+
+          def clean(node):
+              return " ".join(node.text_content().split())
+
+
+          def safe(value):
+              # Giới hạn nội dung từ trang ngoài trong Markdown của GitHub.
+              return "<code>" + html.escape(" ".join(str(value).split())[:240]) + "</code>"
+
+
+          def monday_for(raw, today):
+              raw = raw.strip()
+              if not raw:
+                  return today + timedelta(days=7 - today.weekday())
+              require(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw), "Cần nhập YYYY-MM-DD.")
+              day = date.fromisoformat(raw)
+              require(day.weekday() == 0 and day.year >= 1900, "Cần chọn thứ Hai hợp lệ.")
+              return day
+
+
+          def fetch(url):
+              with tempfile.TemporaryDirectory() as folder:
+                  path = Path(folder) / "fed.html"
+                  result = subprocess.run([
+                      "curl", "--disable", "--silent", "--show-error", "--proto", "=https",
+                      "--connect-timeout", "10", "--max-time", "25", "--max-filesize", "3000000",
+                      "--output", str(path), "--write-out", "%{http_code}", url,
+                  ], capture_output=True, text=True, timeout=32)
+                  if result.returncode:
+                      raise RuntimeError(f"curl {result.returncode} · {result.stderr.strip()}")
+                  code = result.stdout.strip()
+                  lines.append(f"- HTTP **{code}**")
+                  require(code != "404", "Không tìm thấy trang yêu cầu. Lịch tháng có thể chưa được đăng.")
+                  require(code == "200", "Fed chưa trả về trang dữ liệu hợp lệ.")
+                  data = path.read_bytes()
+                  require(b"</html>" in data.lower(), "HTML bị thiếu hoặc không đúng định dạng.")
+                  return dom.fromstring(data, parser=dom.HTMLParser(encoding="utf-8"))
+
+
+          def read_calendar(doc, eastern_day):
+              expected = eastern_day.strftime("%B %Y")
+              article = doc.xpath('//*[@id="article"]')
+              require(len(article) == 1, "Không nhận diện được vùng lịch.")
+              headings = article[0].xpath('.//div[contains(@class,"row-title")]/h4')
+              require(any(clean(h) == expected for h in headings), "Lịch không khớp tháng cần đọc.")
+              panels = article[0].xpath('.//div[contains(concat(" ",normalize-space(@class)," ")," panel-body ")]')
+              events, uncertain = [], []
+              for panel in panels:
+                  cols = panel.xpath('./div/div')
+                  if len(cols) == 2 and "offset" in cols[0].get("class", ""):
+                      clock, desc, dates = "", cols[0], clean(cols[1])
+                  else:
+                      require(len(cols) == 3, "Cấu trúc một dòng lịch đã thay đổi.")
+                      clock, desc, dates = clean(cols[0]), cols[1], clean(cols[2])
+                  title = next((clean(p) for p in desc.xpath("./p") if clean(p)), clean(desc))
+                  require(title and re.fullmatch(r"\d{1,2}(?:\s*,\s*\d{1,2})*", dates),
+                          "Không đọc đủ tên hoặc ngày của một dòng lịch.")
+                  for num in dates.split(","):
+                      day = eastern_day.replace(day=int(num))
+                      try:
+                          t = datetime.strptime(clock.replace(".", "").upper(), "%I:%M %p").time()
+                      except ValueError:
+                          if day == eastern_day:
+                              uncertain.append(title)
+                          continue
+                      local = datetime.combine(day, t, NY).astimezone(VN)
+                      events.append((local, title))
+              require(len(panels) >= 5 and events, "Không đủ dữ liệu để xác nhận đã đọc lịch tháng.")
+              return sorted(events), uncertain
+
+
+          def calendar_check(day):
+              start = datetime.combine(day, time.min, VN)
+              end = start + timedelta(hours=6)
+              begin_et, end_et = start.astimezone(NY), end.astimezone(NY)
+              # Rạng sáng thứ Hai ở Việt Nam nằm trong Chủ nhật tại New York.
+              us_day = begin_et.date()
+              url = BASE + "/newsevents/" + us_day.strftime("%Y-%B").lower() + ".htm"
+              lines.extend([f"### 1. [Lịch sự kiện Fed]({url})", "",
+                            f"- Việt Nam · {start:%d/%m/%Y} từ **00:00 đến trước 06:00**",
+                            f"- New York · {begin_et:%d/%m/%Y} từ {begin_et:%H:%M} đến trước {end_et:%H:%M %Z}"])
+              events, uncertain = read_calendar(fetch(url), us_day)
+              lines.append(f"- Đã đọc {len(events)} lượt có giờ trên lịch tháng {us_day:%m/%Y}.")
+              matches = [(dt, name) for dt, name in events if start <= dt < end]
+              for dt, name in matches:
+                  lines.append(f"- **{dt:%H:%M}** giờ Việt Nam · {safe(name)}")
+              for name in uncertain:
+                  lines.append(f"- Cần kiểm tra giờ công bố · {safe(name)}")
+              require(not uncertain, "Có sự kiện chưa xác định được giờ trong ngày cần quét.")
+              if not matches:
+                  lines.append("- Chưa thấy sự kiện trong khung giờ trên lịch tháng tại thời điểm quét.")
+              sample = next(((dt, name) for dt, name in events if "FOMC" in name), events[0])
+              dt, name = sample
+              lines.append(f"- Mẫu kiểm tra đổi giờ trong tháng · {safe(name)} · "
+                           f"{dt.astimezone(NY):%d/%m %H:%M %Z} → {dt:%d/%m %H:%M} VN")
+
+
+          def read_k8(doc, year):
+              tables = doc.xpath('//table[.//tbody/tr/th[contains(., "Martin Luther King")]]')
+              require(len(tables) == 1 and "K.8" in doc.findtext("head/title", ""),
+                      "Không tìm thấy bảng ngày nghỉ ngân hàng K.8.")
+              table = tables[0]
+              labels = [clean(col) for col in table.xpath("./thead/tr/*")]
+              require(labels.count(str(year)) == 1, f"Bảng K.8 chưa có dữ liệu cho năm {year}.")
+              idx = labels.index(str(year))
+              closed, seen = {}, set()
+              for row in table.xpath("./tbody/tr"):
+                  cells = [clean(c) for c in row.xpath("./th|./td")]
+                  require(len(cells) == len(labels) and cells[0], "Bảng K.8 thiếu ô.")
+                  name, raw = cells[0], cells[idx]
+                  actual = datetime.strptime(f"{year} {raw.rstrip('*').strip()}", "%Y %B %d").date()
+                  seen.add(actual)
+                  # K.8 áp dụng cho Reserve Banks. Nghỉ bù thứ Hai nếu lễ rơi vào Chủ nhật.
+                  if actual.weekday() == 5:
+                      continue
+                  observed = actual + timedelta(days=int(actual.weekday() == 6))
+                  closed[observed] = (name, actual)
+              require(len(seen) >= 11 and date(year, 1, 1) in seen and date(year, 12, 25) in seen,
+                      "Bảng K.8 có vẻ thiếu ngày nghỉ.")
+              return closed
+
+
+          def holiday_check(day):
+              lines.extend([f"### 2. [Ngày nghỉ ngân hàng Fed · K.8]({K8})", "",
+                            f"- Kiểm tra cả ngày **{day:%d/%m/%Y}** theo ngày ngân hàng Mỹ."])
+              closed = read_k8(fetch(K8), day.year)
+              if day in closed:
+                  name, actual = closed[day]
+                  note = f" · nghỉ bù cho {actual:%d/%m}" if actual != day else ""
+                  lines.append(f"- ⚪ **All Day [USD] — Bank Holiday** · {safe(name)}{note}")
+              else:
+                  lines.append("- Ngày này không nằm trong lịch nghỉ của Federal Reserve Banks.")
+              sample = next(d for d, (name, _) in closed.items() if "Martin Luther King" in name)
+              lines.append(f"- Mẫu kiểm tra cột năm · Martin Luther King Jr. Day · {sample:%d/%m/%Y}")
+
+
+          def main():
+              now = datetime.now(VN)
+              lines.append(f"Kiểm tra lúc {now:%H:%M %d/%m/%Y} theo giờ Việt Nam.")
+              try:
+                  day = monday_for(os.getenv("MONDAY", ""), now.date())
+              except ValueError:
+                  lines.append("\n❌ Ngày không hợp lệ. Nhập thứ Hai theo YYYY-MM-DD hoặc để trống.")
+                  return 1
+              lines.append(f"Ngày cần kiểm tra là **thứ Hai {day:%d/%m/%Y}**.")
+              passed = 0
+              for check in (calendar_check, holiday_check):
+                  lines.append("")
+                  try:
+                      check(day)
+                  except Exception as exc:
+                      lines.append(f"- ⚠️ **CHƯA XÁC MINH** · {safe(str(exc) or type(exc).__name__)}")
+                  else:
+                      passed += 1
+                      lines.append("- ✅ Đã đọc và kiểm tra cấu trúc nguồn.")
+              lines.extend(["", f"**Đọc thành công {passed}/2 nguồn.**",
+                            "", "Lịch Fed không có nhãn High Impact của Forex Factory và có thể thiếu "
+                            "thông báo khẩn. Kết quả chỉ phản ánh các mục Fed đã đăng trên hai trang này."])
+              if passed < 2:
+                  lines.append("\nWorkflow báo lỗi để tránh hiểu nhầm nguồn chưa xác minh là lịch trống.")
+              return int(passed != 2)
+
+
+          if __name__ == "__main__":
+              status = main()
+              summary = "\n".join(lines) + "\n"
+              print(summary)
+              if "GITHUB_STEP_SUMMARY" in os.environ:
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+                      out.write(summary)
+              raise SystemExit(status)
+          PYTHON
