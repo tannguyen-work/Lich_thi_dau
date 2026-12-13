@@ -1,0 +1,54 @@
+name: Test USD - Dữ liệu thật (V2)
+run-name: "USD V2 · ${{ inputs.test_date || 'Hôm nay (VN)' }} · ${{ inputs.send_telegram && 'Có yêu cầu gửi thử' || 'Xem trước' }}"
+
+'on':
+  workflow_dispatch:
+    inputs:
+      test_date:
+        description: 'Ngày chạy (YYYY-MM-DD) hoặc để trống cho hôm nay tại Việt Nam. Forex Factory chỉ có tuần hiện tại.'
+        required: false
+        default: ''
+        type: string
+      send_telegram:
+        description: 'Gửi thật một tin CHẠY THỬ vào CHAT_ID hiện tại, kể cả khi có cảnh báo thiếu dữ liệu.'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    name: Lịch USD · Kiểm tra và ghép tin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Lấy mã V2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            usd_red_alert_v2.py
+          sparse-checkout-cone-mode: false
+
+      - name: Tải lịch một lần và xem trước trong Summary
+        id: preview
+        env:
+          TEST_DATE: ${{ inputs.test_date }}
+          SEND_TELEGRAM: ${{ inputs.send_telegram }}
+        run: python3 -I usd_red_alert_v2.py --date="$TEST_DATE"
+
+      - name: Gửi đúng bản đã xem trước đến Telegram
+        if: ${{ inputs.send_telegram && github.run_attempt == '1' && steps.preview.outputs.ready == 'yes' }}
+        env:
+          SEND_TELEGRAM: ${{ inputs.send_telegram }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python3 -I usd_red_alert_v2.py --send-prepared
+
+      - name: Đánh dấu lần chạy thiếu dữ liệu
+        if: ${{ steps.preview.outputs.incomplete == 'yes' }}
+        run: |
+          echo "::error::Chưa xác minh đủ lịch. Xem Summary để biết nguồn và khoảng thời gian bị thiếu."
+          exit 1
