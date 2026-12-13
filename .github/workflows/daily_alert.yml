@@ -1,3 +1,35 @@
+name: Daily USD Red News Alert
+run-name: "USD · ${{ inputs.preview_only && 'Xem trước' || 'Bản tin hằng ngày' }}"
+
+# Lịch do cron-job.org gọi. Giữ nguyên workflow_dispatch và tên file để URL cũ tiếp tục dùng được.
+'on':
+  workflow_dispatch:
+    inputs:
+      preview_only:
+        description: 'Chỉ xem trước trong Summary. Bỏ chọn để gửi thật khi đến giờ và chưa gửi trong ngày.'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: usd-telegram-daily-main
+  cancel-in-progress: false
+
+jobs:
+  send-telegram-alert:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PREVIEW_ONLY: ${{ inputs.preview_only && 'true' || 'false' }}
+    steps:
+      - name: Lấy mã bot chính
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
           sparse-checkout: |
             usd_red_alert.py
           sparse-checkout-cone-mode: false
