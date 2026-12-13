@@ -1,17 +1,44 @@
-name: Daily USD Red News Alert
+          sparse-checkout: |
+            usd_red_alert.py
+          sparse-checkout-cone-mode: false
 
-on:
-  workflow_dispatch: # Nhận lệnh kích hoạt tức thì từ cron-job.org hoặc nút bấm tay
+      - name: Kiểm tra lịch và ghép nội dung
+        id: prepare
+        run: python3 -I usd_red_alert.py --prepare
 
-jobs:
-  send-telegram-alert:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Kiểm tra ngày gửi theo giờ Việt Nam
+        if: steps.prepare.outputs.day != ''
+        id: previous
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .usd-delivery-day
+          key: usd-delivery-v1-${{ steps.prepare.outputs.day }}
+          lookup-only: true
 
-      - name: Run Python Script
+      - name: Bỏ qua yêu cầu trùng
+        if: steps.previous.outputs.cache-hit == 'true'
+        run: echo '🔕 Ngày này đã gửi hoặc đã có lần gửi chưa xác nhận. Không gửi lại.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Gửi một tin Telegram
+        id: telegram
+        if: >-
+          ${{ !inputs.preview_only && github.run_attempt == '1' &&
+              steps.prepare.outputs.day != '' && steps.previous.outcome == 'success' &&
+              steps.previous.outputs.cache-hit != 'true' }}
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-        run: python3 usd_red_alert.py
+        run: python3 -I usd_red_alert.py --send-prepared
+
+      - name: Lưu ngày đã gửi hoặc chưa nhận được phản hồi
+        if: ${{ always() && steps.telegram.outputs.record == 'yes' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .usd-delivery-day
+          key: usd-delivery-v1-${{ steps.prepare.outputs.day }}
+
+      - name: Đánh dấu dữ liệu chưa đầy đủ
+        if: ${{ steps.prepare.outputs.incomplete == 'yes' }}
+        run: |
+          echo "::error::Xem Summary để biết phần lịch chưa xác minh và kết quả gửi Telegram."
+          exit 1
