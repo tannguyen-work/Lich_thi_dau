@@ -1,0 +1,204 @@
+name: Test ShowMyTrades - Monday USD
+
+'on':
+  workflow_dispatch:
+    inputs:
+      monday:
+        description: 'Thứ Hai (YYYY-MM-DD). Bỏ trống để lấy thứ Hai kế tiếp theo giờ Việt Nam. API xem trước tối đa 30 ngày.'
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  check-showmytrades:
+    name: Kiểm tra tin đỏ rạng sáng và ngày nghỉ USD
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Đọc ShowMyTrades và ghi kết quả vào Summary
+        shell: bash
+        env:
+          MONDAY: ${{ inputs.monday }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          """Test only. No checkout, credentials, persistent changes or notifications."""
+          import html
+          import json
+          import os
+          import re
+          import subprocess
+          from datetime import date, datetime, time, timedelta, timezone
+          from zoneinfo import ZoneInfo
+
+          VN = ZoneInfo("Asia/Ho_Chi_Minh")
+          NY = ZoneInfo("America/New_York")
+          URL = "https://showmytrades.com/api/public/calendar/v1?currency=USD&impact=high,holiday&days=30"
+          lines = ["## ShowMyTrades · Kiểm tra thứ Hai (USD)", ""]
+
+
+          class Unverified(Exception):
+              pass
+
+
+          def check(ok, reason):
+              if not ok:
+                  raise Unverified(reason)
+
+
+          def target_day(raw, today):
+              raw = raw.strip()
+              if not raw:
+                  return today + timedelta(days=7 - today.weekday())
+              try:
+                  day = date.fromisoformat(raw)
+              except ValueError:
+                  raise Unverified("Ngày không hợp lệ. Nhập YYYY-MM-DD hoặc để trống.")
+              check(raw == day.isoformat() and day.weekday() == 0,
+                    "Cần chọn đúng thứ Hai theo YYYY-MM-DD hoặc để trống.")
+              return day
+
+
+          def download():
+              # Một lần gọi cho cả High và Holiday. Không ghép dữ liệu người dùng vào lệnh.
+              reply = subprocess.run([
+                  "curl", "--disable", "--silent", "--show-error", "--proto", "=https",
+                  "--connect-timeout", "12", "--max-time", "35", "--max-filesize", "2000000",
+                  "--write-out", "\\n%{http_code}", URL,
+              ], capture_output=True, timeout=45)
+              check(reply.returncode == 0, f"Lỗi kết nối curl (mã {reply.returncode}).")
+              body, _, code = reply.stdout.rpartition(b"\n")
+              check(re.fullmatch(rb"[0-9]{3}", code), "Không đọc được mã HTTP.")
+              lines.append(f"- [ShowMyTrades API]({URL}) · HTTP **{code.decode()}**")
+              check(code == b"200", "API không trả HTTP 200. Kiểm tra lại nguồn.")
+              return json.loads(body)
+
+
+          def timestamp(value):
+              stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+              check(stamp.tzinfo is not None, "Thiếu múi giờ trong dữ liệu.")
+              return stamp.astimezone(timezone.utc)
+
+
+          def parse(data):
+              check(isinstance(data, dict), "Phản hồi không đúng cấu trúc JSON.")
+              first, last = timestamp(data["from"]), timestamp(data["to"])
+              generated = timestamp(data["generated_at"])
+              check(first <= generated < last, "Phạm vi thời gian của API không hợp lệ.")
+              rows = data["events"]
+              check(isinstance(rows, list) and type(data["count"]) is int and len(rows) == data["count"],
+                    "Số sự kiện không khớp với trường count.")
+              check(rows, "Toàn bộ danh sách 30 ngày trống. Cần kiểm tra lại nguồn.")
+              events = {}
+              for item in rows:
+                  check(isinstance(item, dict), "Một sự kiện không đúng cấu trúc.")
+                  if item["currency"] != "USD" or item["impact"] not in ("high", "holiday"):
+                      continue
+                  status = item["status"]
+                  if status in ("cancelled", "canceled"):
+                      continue
+                  check(status in ("scheduled", "moved", "tentative"), "Trạng thái sự kiện chưa hỗ trợ.")
+                  event_id, title = item["id"], item["title"]
+                  check(isinstance(event_id, str) and event_id.strip() and isinstance(title, str)
+                        and title.strip(), "Thiếu tên hoặc ID sự kiện.")
+                  stamp = timestamp(item["time"])
+                  check(type(item["ts"]) is int and stamp.timestamp() == item["ts"] and first <= stamp <= last,
+                        "Giờ sự kiện không khớp với dữ liệu API.")
+                  row = (stamp, item["impact"], " ".join(title.split()), status)
+                  check(event_id not in events or events[event_id] == row, "Có hai dữ liệu khác nhau cùng ID.")
+                  events[event_id] = row
+              check(events, "Không đọc được bản ghi USD hợp lệ trong toàn bộ dữ liệu.")
+              return first, last, generated, sorted(events.values())
+
+
+          def windows(day):
+              # High theo giờ Việt Nam. Holiday giữ đúng ngày ngân hàng Mỹ, kể cả khi đổi DST.
+              vn_start = datetime.combine(day, time.min, VN)
+              us_start = datetime.combine(day, time.min, NY)
+              return [
+                  ("high", vn_start, vn_start + timedelta(hours=6)),
+                  ("holiday", us_start, us_start + timedelta(days=1)),
+              ]
+
+
+          def select(events, kind, start, end):
+              return [e for e in events if e[1] == kind and start <= e[0] < end]
+
+
+          def self_test():
+              # Kiểm tra biên giờ và ngày lễ bằng dữ liệu giả lập tách khỏi lịch thật.
+              for monday in (date(2026, 12, 14), date(2027, 7, 5)):
+                  for kind, start, end in windows(monday):
+                      stamps = [start - timedelta(seconds=1), start, end - timedelta(seconds=1), end]
+                      events = [(t.astimezone(timezone.utc), kind, str(i), "scheduled")
+                                for i, t in enumerate(stamps)]
+                      check([e[2] for e in select(events, kind, start, end)] == ["1", "2"],
+                            "Lỗi kiểm thử mốc thời gian.")
+
+
+          def report(day, data):
+              first, last, generated, events = parse(data)
+              count_high = sum(e[1] == "high" for e in events)
+              lines.extend([
+                  f"- API tạo dữ liệu lúc {generated.astimezone(VN):%H:%M %d/%m/%Y} (VN).",
+                  f"- Phạm vi API theo giờ Việt Nam · {first.astimezone(VN):%d/%m/%Y %H:%M} "
+                  f"→ {last.astimezone(VN):%d/%m/%Y %H:%M}.",
+                  f"- Toàn bộ phản hồi USD có {count_high} High và {len(events)-count_high} Holiday.",
+              ])
+              verified = 0
+              for kind, start, end in windows(day):
+                  high = kind == "high"
+                  label = "🔴 High USD · 00:00 đến trước 06:00 (VN)" if high else "⚪ Holiday USD · Cả ngày theo New York"
+                  lines.extend(["", f"### {label}", ""])
+                  if first > start or last < end:
+                      lines.append("⚠️ **CHƯA XÁC MINH** · API chưa bao phủ trọn khoảng cần kiểm tra.")
+                      continue
+                  verified += 1
+                  found = select(events, kind, start, end)
+                  for at, _, title, status in found:
+                      when = at.astimezone(VN).strftime("%H:%M") if high else "All Day"
+                      note = {"tentative": " (giờ dự kiến)", "moved": " (đã đổi lịch)"}.get(status, "")
+                      lines.append(f"- **{when} [USD]** — <code>{html.escape(title[:220])}</code>{note}")
+                  if not found:
+                      lines.append("Chưa thấy tin High USD trong khung rạng sáng." if high
+                                   else "Chưa thấy Holiday USD cho ngày này.")
+                  if high:
+                      other = sum(k == "high" and at.astimezone(VN).date() == day and at >= end
+                                  for at, k, _, _ in events)
+                      if other:
+                          lines.append(f"\nĐã loại {other} tin High từ 06:00 trở đi trong ngày.")
+              lines.extend(["", f"**Đủ dữ liệu để kiểm tra {verified}/2 mục.**"])
+              if verified != 2:
+                  lines.append("\nAPI chỉ cho xem trước tối đa 30 ngày. Chọn ngày gần hơn hoặc chạy lại sau.")
+              return int(verified != 2)
+
+
+          def main():
+              now = datetime.now(VN)
+              try:
+                  day = target_day(os.getenv("MONDAY", ""), now.date())
+                  lines.extend([f"**Thứ Hai {day:%d/%m/%Y}** · Kiểm tra lúc {now:%H:%M %d/%m/%Y} (VN)", ""])
+                  self_test()
+                  lines.append("- Kiểm thử biên giờ mùa hè và mùa đông (giả lập) · Đạt")
+                  return report(day, download())
+              except Unverified as exc:
+                  reason = str(exc)
+              except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError,
+                      AttributeError, OverflowError) as exc:
+                  reason = f"Không thể tải hoặc đọc dữ liệu ({type(exc).__name__})."
+              lines.extend(["", f"⚠️ **CHƯA XÁC MINH** · {reason}"])
+              return 1
+
+
+          if __name__ == "__main__":
+              result = main()
+              lines.extend(["", "Chỉ kiểm thử ShowMyTrades. Không gửi Telegram."])
+              output = "\n".join(lines) + "\n"
+              print(output)
+              if os.environ.get("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                      summary.write(output)
+              raise SystemExit(result)
+          PYTHON
