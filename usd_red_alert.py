@@ -2,7 +2,7 @@
 
 Chạy trực tiếp chỉ xem trước. Workflow daily_alert.yml tách riêng bước gửi
 để không cần cấp thông tin Telegram cho bước đọc lịch.
-"""FV
+"""
 
 import argparse
 import html
