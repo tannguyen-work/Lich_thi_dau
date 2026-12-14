@@ -2,7 +2,7 @@
 
 Chạy trực tiếp chỉ xem trước. Workflow daily_alert.yml tách riêng bước gửi
 để không cần cấp thông tin Telegram cho bước đọc lịch.
-"""
+"""FV
 
 import argparse
 import html
@@ -93,7 +93,12 @@ class Bulletin:
 
     @property
     def message(self):
-        return DIVIDER.join(self.blocks)
+        text = DIVIDER.join(self.blocks)
+
+        empty = {
+            NO_RED + "\n\n" + NO_GRAY,
+            NO_EARLY + "\n\n" + NO_BANK,
+        }
 
 
 def sunday(day):
