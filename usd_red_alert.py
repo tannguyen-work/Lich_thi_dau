@@ -100,6 +100,16 @@ class Bulletin:
             NO_EARLY + "\n\n" + NO_BANK,
         }
 
+        # Chỉ đổi biểu tượng khi toàn bộ bản tin
+        # không có sự kiện và dữ liệu đã được xác minh.
+        if not self.errors and all(
+            block.partition("\n\n")[2] in empty
+            for block in self.blocks
+        ):
+            return text.replace("📅", "✅", 1)
+
+        return text
+
 
 def sunday(day):
     return day - ((day.weekday() + 1) % 7) * DAY
