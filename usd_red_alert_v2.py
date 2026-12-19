@@ -30,10 +30,7 @@ SMT_URL = "https://showmytrades.com/api/public/calendar/v1?currency=USD&impact=h
 MAX_BYTES = 2_000_000
 DIVIDER = "\n\n──────────────\n\n"
 TEST_LABEL = "🧪 <b>CHẠY THỬ USD · "
-NO_RED = "🔴 Hôm nay không có tin Đỏ (High Impact) nào."
-NO_GRAY = "⚪️ Hôm nay không có tin Xám (Non-Economic) nào."
-NO_EARLY = "🌙 Không có tin Đỏ rạng sáng thứ 2."
-NO_BANK = "⚪️ Không có tin Xám (Non-Economic) nào."
+RED, GRAY, CLEAR, WARNING = "🔴", "⚪️", "✅", "⚠️"
 
 
 class Unverified(Exception):
@@ -202,7 +199,7 @@ def read_source(name, url, parser, report, fetch):
     return None
 
 
-def group(header, rows, empty=""):
+def group(header, rows):
     # Loại bản trùng, vẫn giữ hai tiêu đề khác nhau cùng giờ.
     seen = set()
     lines = []
@@ -214,26 +211,110 @@ def group(header, rows, empty=""):
         label = "All Day [USD]" if event.all_day else event.when.astimezone(VN).strftime("%H:%M")
         note = {"tentative": " (dự kiến)", "moved": " (đã đổi lịch)"}.get(event.status, "")
         lines.append(f"• <b>{label}</b> — {html.escape(event.title, quote=False)}{note}")
-    return header + "\n" + "\n".join(lines) if lines else empty
+    return header + "\n" + "\n".join(lines) if lines else ""
 
 
-def daily_block(day, events):
-    tomorrow = day + DAY
-    lines = [f"📅 <b>HÔM NAY – {day_name(day)}</b>"]
+@dataclass
+class News:
+    """None là chưa xác minh. Danh sách rỗng là đã kiểm tra và không có tin."""
+    red: list[Event] | None
+    gray: list[Event] | None
+    saturday: list[Event] = field(default_factory=list)
+
+    @property
+    def icon(self):
+        if self.red is None or self.gray is None:
+            return WARNING
+        if self.gray:
+            return GRAY
+        if self.red or self.saturday:
+            return RED
+        return CLEAR
+
+
+def ff_news(day, events):
+    """Thứ 6 tính cả tin Đỏ đầu thứ 7 vào biểu tượng thứ nhất."""
     if events is None:
-        return lines[0] + "\n\n⚠️ Chưa xác minh được tin Đỏ, tin Xám hôm nay và tin rạng sáng hôm sau."
+        return News(None, None), News(None, None)
+    tomorrow = day + DAY
+    start, midnight, end = at(day, 6), at(tomorrow), at(tomorrow, 6)
+    today = News(
+        [e for e in events if e.red and start <= e.when < midnight],
+        [e for e in events if not e.red and e.day == day],
+    )
+    early = [e for e in events if e.red and midnight <= e.when < end]
+    if day.weekday() == FRIDAY:
+        today.saturday = early
+        return today, None  # Phần thứ 2 sẽ lấy từ ShowMyTrades.
+    return today, News(early, [e for e in events if not e.red and e.day == tomorrow])
 
-    today_red = [e for e in events if e.red and at(day, 6) <= e.when < at(tomorrow)]
-    early = [e for e in events if e.red and at(tomorrow) <= e.when < at(tomorrow, 6)]
-    gray = [e for e in events if not e.red and e.day == day]
-    lines.append(group("🔴 <b>TIN ĐỎ USD</b>", today_red, NO_RED))
-    lines.append(group("⚪️ <b>TIN XÁM USD (NON-ECONOMIC)</b>", gray, NO_GRAY))
-    if early:
-        lines.append(group(f"🌙 <b>RẠNG SÁNG {day_name(tomorrow)}</b>", early))
-    if day.weekday() < FRIDAY:
-        next_gray = [e for e in events if not e.red and e.day == tomorrow]
-        if next_gray:
-            lines.append(group(f"⚪️ <b>TIN XÁM USD · NGÀY MAI – {day_name(tomorrow)}</b>", next_gray))
+
+def monday_news(monday, feed, report):
+    """Kiểm tra riêng hai khoảng để giữ phần đã xác minh khi thiếu dữ liệu."""
+    if feed is None:
+        return News(None, None)
+    events, first, last = feed
+
+    def select(red, start, end, name):
+        if first <= start and end <= last:
+            return [e for e in events if e.red == red and start <= e.when < end]
+        report.errors.append(
+            f"ShowMyTrades · Không đủ dữ liệu cho {name} "
+            f"({start.astimezone(VN):%d/%m %H:%M} – {end.astimezone(VN):%d/%m %H:%M} VN)."
+        )
+        return None
+
+    return News(
+        select(True, at(monday), at(monday, 6), "tin Đỏ USD thứ 2 (00:00–06:00)"),
+        select(False, at(monday, tz=NY), at(monday + DAY, tz=NY), "ngày nghỉ USD thứ 2"),
+    )
+
+
+def daily_block(day, today, upcoming):
+    heading = f"{today.icon}{upcoming.icon} <b>HÔM NAY – {day_name(day)}</b>"
+    if today.icon == CLEAR:
+        return heading + ": Hôm nay không có tin tức quan trọng nào cho đồng USD."
+    if today.icon == WARNING:
+        if day.weekday() == FRIDAY:
+            return heading + ": Chưa xác minh được lịch USD hôm nay và 00:00–06:00 thứ 7."
+        return heading + ": Chưa xác minh được lịch USD hôm nay và phần báo trước ngày mai."
+
+    lines = [heading]
+    if today.red:
+        lines.append(group(f"{RED} <b>TIN ĐỎ USD</b>", today.red))
+    if today.gray:
+        lines.append(group(f"{GRAY} <b>TIN XÁM USD (NON-ECONOMIC)</b>", today.gray))
+    if today.saturday:
+        lines.append(group(
+            f"{RED} <b>TIN ĐỎ USD (00:00–06:00) – {day_name(day + DAY)}</b>",
+            today.saturday,
+        ))
+    return "\n\n".join(lines)
+
+
+def upcoming_block(day, target, news):
+    monday = day.weekday() in (FRIDAY, SUNDAY)
+    if day.weekday() == FRIDAY:
+        title = f"THỨ 2 TUẦN SAU ({target:%d/%m/%Y})"
+    else:
+        title = f"NGÀY MAI – {day_name(target)}"
+    heading = f"{news.icon} <b>{title}</b>"
+    if news.icon == CLEAR:
+        # SMT chỉ bao phủ tin High đầu ngày và Holiday của thứ 2.
+        return heading + ": Không có tin Đỏ USD (00:00–06:00) và không có ngày nghỉ USD."
+    if news.red is None and news.gray is None:
+        return heading + ": Chưa xác minh được tin Đỏ USD (00:00–06:00) và ngày nghỉ USD."
+
+    lines = [heading]
+    if news.red is None:
+        lines.append(f"{WARNING} Chưa xác minh được tin Đỏ USD (00:00–06:00).")
+    elif news.red:
+        lines.append(group(f"{RED} <b>TIN ĐỎ USD (00:00–06:00)</b>", news.red))
+    if news.gray is None:
+        lines.append(f"{WARNING} Chưa xác minh được ngày nghỉ USD thứ 2.")
+    elif news.gray:
+        label = "HOLIDAY / ALL DAY" if monday else "TIN XÁM USD (NON-ECONOMIC)"
+        lines.append(group(f"{GRAY} <b>{label}</b>", news.gray))
     return "\n\n".join(lines)
 
 
@@ -251,66 +332,42 @@ def dst_block(day, monday, now):
     tense = "đã" if instant.astimezone(NY).utcoffset() == after else "sẽ"
     offset = int(after.total_seconds() / 3600)
     return (
-        f"📅 <b>{day_name(sun)}</b>\n\n⚪️ <b>Daylight Saving Time</b>\n"
-        f"{icon} New York {tense} chuyển sang giờ {season} (UTC{offset:+d}).\n"
+        f"{icon} <b>{day_name(sun)} · Daylight Saving Time</b>\n"
+        f"New York {tense} chuyển sang giờ {season} (UTC{offset:+d}).\n"
         f"🕐 Tin công bố cùng giờ New York sẽ {shift} hơn 1 tiếng theo giờ Việt Nam."
     )
 
 
-def monday_block(day, monday, feed, report):
-    title = "THỨ 2 TUẦN SAU" if day.weekday() == FRIDAY else "NGÀY MAI – THỨ 2"
-    lines = [f"📅 <b>{title} ({monday:%d/%m/%Y})</b>"]
-    windows = [
-        (
-            True,
-            at(monday),
-            at(monday, 6),
-            "tin Đỏ rạng sáng thứ 2",
-            "🌙 <b>TIN ĐỎ RẠNG SÁNG USD</b>",
-            NO_EARLY,
-        ),
-        (
-            False,
-            at(monday, tz=NY),
-            at(monday + DAY, tz=NY),
-            "ngày nghỉ USD thứ 2",
-            "⚪️ <b>HOLIDAY / ALL DAY</b>",
-            NO_BANK,
-        ),
-    ]
-    for red, start, end, name, header, empty in windows:
-        if feed is not None:
-            events, first, last = feed
-            if first <= start and end <= last:
-                matches = [e for e in events if e.red == red and start <= e.when < end]
-                lines.append(group(header, matches, empty))
-                continue
-            report.errors.append(
-                f"ShowMyTrades · Không đủ dữ liệu cho {name} "
-                f"({start.astimezone(VN):%d/%m %H:%M} – {end.astimezone(VN):%d/%m %H:%M} VN)."
-            )
-        lines.append(f"⚠️ Chưa xác minh được {name}.")
-    return "\n\n".join(lines)
-
-
 def build(day, now, fetch=download):
     report = Bulletin()
-    if day.weekday() == SATURDAY:
+    weekday = day.weekday()
+    if weekday == SATURDAY:
         return report
-    if day.weekday() < SATURDAY:
+
+    target = day + DAY
+    if weekday != SUNDAY:
         events = read_source(
             "Forex Factory", FF_URL, lambda data: parse_ff(data, day, report), report, fetch
         )
-        report.blocks.append(daily_block(day, events))
-    if day.weekday() in (FRIDAY, SUNDAY):
-        monday = day + (7 - day.weekday()) * DAY
-        change = dst_block(day, monday, now)
-        if change:
-            report.blocks.append(change)
+        today, upcoming = ff_news(day, events)
+
+    weekend_preview = weekday in (FRIDAY, SUNDAY)
+    if weekend_preview:
+        target = day + (7 - weekday) * DAY
         feed = read_source(
             "ShowMyTrades", SMT_URL, lambda data: parse_smt(data, now, report), report, fetch
         )
-        report.blocks.append(monday_block(day, monday, feed, report))
+        upcoming = monday_news(target, feed, report)
+
+    if weekday != SUNDAY:
+        report.blocks.append(daily_block(day, today, upcoming))
+    if weekend_preview:
+        change = dst_block(day, target, now)
+        if change:
+            report.blocks.append(change)
+    # Trong tuần, lỗi FF đã được báo chung ở phần hôm nay.
+    if weekend_preview or upcoming.red or upcoming.gray:
+        report.blocks.append(upcoming_block(day, target, upcoming))
     return report
 
 
